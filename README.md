@@ -86,11 +86,17 @@ chunks nor settings.
 - `cargo fmt --check`, `cargo clippy -D warnings`, `cargo test`;
 - release build (`cargo horizon-mod build`) plus a package check, uploaded as an
   artifact;
-- on `v*` tags, verifies the tag matches the manifest version and publishes a
-  GitHub Release with the `.hmod` and its SHA-256.
+- **every validated push to `main` is released automatically**: the
+  `auto-release` job bumps the manifest's patch version, commits the bump back
+  (marked `[release-bot]`, which makes CI ignore that commit so it never loops),
+  and tags it — the tag then publishes the release;
+- on `v*` tags (automatic or cut by hand), verifies the tag matches the manifest
+  version and publishes a GitHub Release with the `.hmod` and its SHA-256.
 
-The workflow runs with least-privilege permissions (`contents: read`; only the
-release job writes).
+Runs are serialized per ref so two quick merges can't race the version bump.
+Permissions are least-privilege: `contents: read` for the check job; only
+`auto-release` (pushes the bump + tag) and `release` (creates the GitHub
+Release) write.
 
 ## Limitations
 

@@ -7,8 +7,15 @@ on:
   pull_request:
   workflow_dispatch:
 
-# Least privilege: reading the code is all most jobs need. Only the release
-# job writes, and only to create the GitHub Release.
+# One run per ref at a time: two quick merges must not race the auto-release
+# bump (the queued run re-reads the fresh origin/main before pushing).
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+# Least privilege: the check job only reads. The auto-release job writes the
+# version-bump commit and its tag; the release job writes only to create the
+# GitHub Release.
 permissions:
   contents: read
 
@@ -17,6 +24,11 @@ env:
 
 jobs:
   check:
+    # The release bot's own bump commit (marked [release-bot]) is a no-op here
+    # and in auto-release, so the version bump never re-triggers this job.
+    # Note: [skip ci] cannot be used for this — it would also suppress the
+    # tag-triggered release run, which must always fire.
+    if: github.event_name != 'push' || github.ref != 'refs/heads/main' || !contains(github.event.head_commit.message, '[release-bot]')
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -67,9 +79,46 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+  # Every validated push to main cuts a release automatically: bump the manifest
+  # patch version, commit it back, and tag it. The tag push lands in the release
+  # job below, which is the single publisher. The [release-bot] marker in the
+  # commit message makes the bot's own commit a no-op in check and here, so the
+  # bump never re-triggers this job.
+  auto-release:
+    needs: check
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && !contains(github.event.head_commit.message, '[release-bot]')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Bump the version and tag the release
+        run: |
+          set -euo pipefail
+          # Work from the freshest origin/main so a merge landing while this
+          # job runs is included, never fought.
+          git fetch origin main
+          version="$(git show origin/main:horizon-mod.toml | python3 -c 'import tomllib,sys; print(tomllib.load(sys.stdin.buffer)["version"])')"
+          IFS=. read -r major minor patch <<<"$version"
+          next="$major.$minor.$((patch + 1))"
+          git checkout -q -B ci/auto-release origin/main
+          sed -i "s/^version = \"[^\"]*\"/version = \"$next\"/" horizon-mod.toml
+          # The edit must have landed; fail loudly rather than tag a lie.
+          grep -q "^version = \"$next\"" horizon-mod.toml
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add horizon-mod.toml
+          git commit -m "chore(release): v$next [release-bot]"
+          git tag "v$next"
+          git push origin HEAD:main "refs/tags/v$next"
+          echo "Cut v$next: the tag push triggers the release job."
+
   release:
     needs: check
-    # Only a `v*` tag publishes; every other push just checks and builds.
+    # Only a `v*` tag publishes — pushes to main get there automatically via
+    # auto-release; tags cut by hand publish the same way.
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     timeout-minutes: 10
