@@ -1,6 +1,6 @@
 id = "visible_barriers"
 name = "Visible Barriers"
-version = "0.1.1"
+version = "0.1.2"
 description = "Draws normally invisible blocks (barrier, structure void, light, moving piston) as colored boxes, toggled from a configurable key."
 authors = ["ein_kaktus_"]
 api = "0.2"
