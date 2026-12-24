@@ -368,7 +368,7 @@ impl Hooks for Mod {
     /// frame's highlights is never worth panicking the renderer.
     fn submit_custom_geometry(
         &self,
-        _host: &dyn ClientHost,
+        host: &dyn ClientHost,
         event: &mut SubmitCustomGeometryEvent<'_>,
     ) {
         let mut st = lock(&self.state);
@@ -418,7 +418,7 @@ impl Hooks for Mod {
         // solid-color boxes if the shader can't build or the draw fails.
         if !pipeline_quads.is_empty() {
             if pipeline_ref.is_none() {
-                *pipeline_ref = resolve_pipeline(_host);
+                *pipeline_ref = resolve_pipeline(host);
             }
             if let Some(pipeline) = *pipeline_ref {
                 // Upload the pixel data (4096 bytes retained across frames)
