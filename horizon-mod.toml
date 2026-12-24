@@ -1,0 +1,16 @@
+id = "visible_barriers"
+name = "Visible Barriers"
+version = "0.1.0"
+description = "Draws normally invisible blocks (barrier, structure void, light, moving piston) as colored boxes, toggled from a configurable key."
+authors = ["ein_kaktus_"]
+api = "0.2"
+side = "client"
+# Required by the manifest format for every mod (the native template declares it
+# too): this mod's registration requests existing vanilla block keys through
+# the registries registrar, which is what this capability covers.
+capabilities = ["registries"]
+
+[native]
+game = "26.4.1"
+horizon = "ee172b7b26ebc080a62d0914363e5e3c4de68c84"
+mixins = "4b21053b491513f3991272cca1898e39889de06c"

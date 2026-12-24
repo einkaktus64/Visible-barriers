@@ -1,0 +1,113 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+# Least privilege: reading the code is all most jobs need. Only the release
+# job writes, and only to create the GitHub Release.
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable, 2026-10-16
+        with:
+          components: rustfmt, clippy
+          toolchain: stable
+          # `cargo horizon-mod check` type-checks the pinned SDK for host and
+          # wasm32, so the wasm target must exist even for a native mod.
+          targets: wasm32-unknown-unknown
+
+      - name: Install cargo-horizon-mod for pinned Horizon commit
+        run: |
+          HORIZON_REV="$(python3 -c 'import tomllib; print(tomllib.load(open("horizon-mod.toml", "rb"))["native"]["horizon"])')"
+          cargo install --locked --git https://github.com/horizon-rust/horizon --rev "$HORIZON_REV" cargo-horizon-mod
+
+      # Fetches the pinned SDK into .horizon/ (gitignored) and validates the
+      # manifest and the API items the mod uses.
+      - name: Fetch pinned SDK and check the mod
+        run: cargo horizon-mod check
+
+      - name: Format, clippy, and unit tests
+        run: |
+          cargo fmt -- --check
+          cargo clippy --all-targets -- -D warnings
+          cargo test
+
+      # The release build. The SDK pins its own rustc; the toolchain falls back
+      # to a rustup toolchain of that exact version when the PATH one differs.
+      - name: Install the SDK's pinned Rust toolchain
+        run: |
+          rust="$(python3 -c 'import json; print(json.load(open(".horizon/sdk/sdk.json"))["toolchain"]["rust"])')"
+          rustup toolchain install "$rust" --profile minimal
+
+      - name: Build the release .hmod and verify the package
+        run: |
+          cargo horizon-mod build
+          cargo horizon-mod check target/horizon-mod/visible_barriers.hmod
+
+      - name: Upload the package
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: visible_barriers-hmod
+          path: target/horizon-mod/visible_barriers.hmod
+          if-no-files-found: error
+          retention-days: 30
+
+  release:
+    needs: check
+    # Only a `v*` tag publishes; every other push just checks and builds.
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: The tag and the manifest version name the same release
+        run: |
+          set -euo pipefail
+          version="$(python3 -c 'import tomllib; print(tomllib.load(open("horizon-mod.toml", "rb"))["version"])')"
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match horizon-mod.toml version $version"
+            exit 1
+          fi
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: visible_barriers-hmod
+          path: dist
+
+      - name: Checksums
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum visible_barriers.hmod | cut -d' ' -f1 > visible_barriers.hmod.sha256
+
+      - name: Publish the GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          notes="Visible Barriers ${GITHUB_REF_NAME#v}: draws normally invisible blocks (barrier, structure void, light, moving piston) as colored boxes, toggled from a configurable key.
+
+          Native mod: install through the Horizon launcher (or copy into horizon-native-mods/ and enable); the launcher builds it for your game build."
+          gh release create "$GITHUB_REF_NAME" \
+            dist/visible_barriers.hmod \
+            dist/visible_barriers.hmod.sha256 \
+            --title "Visible Barriers ${GITHUB_REF_NAME#v}" \
+            --notes "$notes"
