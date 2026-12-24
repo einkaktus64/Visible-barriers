@@ -20,7 +20,10 @@ voids and lights are — toggled from a single key.
   across restarts; the keybind writes the same setting the settings page edits.
 - **Boxes, not overlays**: highlight quads are submitted through the game's own
   world draw context with depth testing, so terrain in front of a barrier hides it
-  and the world's depth still cuts the highlight.
+  and the world's depth still cuts the highlight. Barrier blocks additionally get
+  a **procedural 16×16 pixel-art texture** (red border, dark crimson shading,
+  bright-red highlights, diagonal warning stripe on a near-black centre) mapped
+  onto every face through a custom render pipeline — no external texture assets.
 - **Bounded work**: at most 64 blocks of render radius, 512 highlighted blocks per
   frame (nearest first), and 8 chunk columns scanned per tick. The position cache
   updates from the game's chunk deltas and block-change events, so it stays exact
@@ -67,7 +70,7 @@ color is adjustable in **Options > Mods**.
 cargo horizon-mod check     # fetches the pinned SDK into .horizon/ and validates
 cargo fmt -- --check
 cargo clippy --all-targets -- -D warnings
-cargo test                  # 18 unit tests over the pure logic
+cargo test                  # 26 unit tests over the pure logic
 cargo horizon-mod build     # the release .hmod
 ```
 
@@ -108,5 +111,9 @@ Release) write.
   non-finite, that frame's highlights are dropped rather than failing the render.
 - Strings are English only (installed at client setup); other languages fall back
   to English until a resource pack or translation adds them.
+- The barrier texture requires the mod's WGSL shader asset
+  (`assets/visible_barriers/shaders/pipeline/barrier.wgsl`) to build. If the
+  shader can't be compiled (missing file, GPU refusal), the pipeline is optional
+  and barriers fall back to solid-color boxes instead of textured ones.
 - The mod is inactive on the title screen and while reconfiguring; boxes appear
   only while a client world is open.

@@ -15,10 +15,12 @@ use std::collections::{HashMap, VecDeque};
 
 use mod_api::SectionData;
 
-use crate::config::palette_entry_is_target;
+use crate::config::{palette_entry_is_barrier, palette_entry_is_target};
 
-/// World-space positions of target blocks in one loaded chunk column.
-pub type ChunkHits = Vec<[i32; 3]>;
+/// World-space positions of target blocks in one loaded chunk column, tagged
+/// with whether each position is a barrier block (which gets the procedural
+/// texture) or another invisible block (solid color only).
+pub type ChunkHits = Vec<([i32; 3], bool)>;
 
 /// The mod's cache state for the one client level currently shown.
 #[derive(Default)]
@@ -79,7 +81,8 @@ pub fn chunk_key(pos: [i32; 3]) -> [i32; 2] {
     [pos[0] >> 4, pos[2] >> 4]
 }
 
-/// Scan one section for target blocks and return their world positions.
+/// Scan one section for target blocks and return their world positions,
+/// tagged with whether each is a barrier block.
 ///
 /// `chunk` is the column's `[x, z]` in chunks and `section.y` the section's y
 /// as `SectionPos` reads it. Cells are visited in vanilla's
@@ -109,13 +112,15 @@ pub fn scan_section(section: &SectionData, chunk: [i32; 2]) -> ChunkHits {
                     Some(&palette) => palette as usize,
                     None => continue,
                 };
-                if section
-                    .block_palette
-                    .get(cell)
-                    .is_some_and(|entry| palette_entry_is_target(entry))
-                {
-                    hits.push([base_x + lx, base_y + ly, base_z + lz]);
+                let entry = match section.block_palette.get(cell) {
+                    Some(entry) => entry,
+                    None => continue,
+                };
+                if !palette_entry_is_target(entry) {
+                    continue;
                 }
+                let is_barrier = palette_entry_is_barrier(entry);
+                hits.push(([base_x + lx, base_y + ly, base_z + lz], is_barrier));
             }
         }
     }
@@ -134,9 +139,10 @@ pub fn scan_chunk(sections: &[SectionData], chunk: [i32; 2]) -> ChunkHits {
 }
 
 /// Remove one position from a chunk's hits, swapping the last into its slot.
-/// True when the position was there.
+/// Matches by position only, ignoring the barrier tag. True when the position
+/// was there.
 pub fn remove_hit(hits: &mut ChunkHits, pos: [i32; 3]) -> bool {
-    if let Some(i) = hits.iter().position(|&p| p == pos) {
+    if let Some(i) = hits.iter().position(|&(p, _)| p == pos) {
         let last = hits.len() - 1;
         hits.swap(i, last);
         hits.pop();
@@ -147,12 +153,14 @@ pub fn remove_hit(hits: &mut ChunkHits, pos: [i32; 3]) -> bool {
 }
 
 /// Add one position to a chunk's hits unless it is already there.
-/// True when the position was added.
-pub fn add_hit(hits: &mut ChunkHits, pos: [i32; 3]) -> bool {
-    if hits.contains(&pos) {
+/// Matches by position only, ignoring the barrier tag. `is_barrier` tags
+/// whether the block at `pos` is a barrier (textured) or another target
+/// (solid color). True when the position was added.
+pub fn add_hit(hits: &mut ChunkHits, pos: [i32; 3], is_barrier: bool) -> bool {
+    if hits.iter().any(|&(p, _)| p == pos) {
         false
     } else {
-        hits.push(pos);
+        hits.push((pos, is_barrier));
         true
     }
 }
@@ -218,7 +226,7 @@ mod tests {
             &[(561, 1)],
         );
         let hits = scan_section(&s, [2, 5]);
-        assert_eq!(hits, vec![[2 * 16 + 1, 4 * 16 + 2, 5 * 16 + 3]]);
+        assert_eq!(hits, vec![([2 * 16 + 1, 4 * 16 + 2, 5 * 16 + 3], false)]);
     }
 
     #[test]
@@ -237,18 +245,18 @@ mod tests {
         let b = section(1, &["minecraft:stone", "minecraft:light"], &[(1, 1)]);
         let hits = scan_chunk(&[a, b], [0, 0]);
         assert_eq!(hits.len(), 2);
-        assert!(hits.contains(&[0, 0, 0]));
-        assert!(hits.contains(&[1, 16, 0]));
+        assert!(hits.contains(&([0, 0, 0], true))); // barrier
+        assert!(hits.contains(&([1, 16, 0], false))); // light
     }
 
     #[test]
     fn add_and_remove_hits() {
         let mut hits = ChunkHits::new();
-        assert!(add_hit(&mut hits, [1, 2, 3]));
-        assert!(!add_hit(&mut hits, [1, 2, 3])); // duplicate
-        assert!(add_hit(&mut hits, [4, 5, 6]));
+        assert!(add_hit(&mut hits, [1, 2, 3], false));
+        assert!(!add_hit(&mut hits, [1, 2, 3], true)); // duplicate
+        assert!(add_hit(&mut hits, [4, 5, 6], true));
         assert!(remove_hit(&mut hits, [1, 2, 3]));
-        assert_eq!(hits, vec![[4, 5, 6]]); // swap-remove kept the rest
+        assert_eq!(hits, vec![([4, 5, 6], true)]); // swap-remove kept the rest
         assert!(!remove_hit(&mut hits, [9, 9, 9]));
     }
 
@@ -260,7 +268,7 @@ mod tests {
         assert_eq!(state.scan_queue.len(), 2);
         assert!(!state.is_cached([1, 2]));
         // A scan lands:
-        state.chunks.insert([1, 2], vec![[16, 64, 32]]);
+        state.chunks.insert([1, 2], vec![([16, 64, 32], false)]);
         assert!(state.is_cached([1, 2]));
         state.drop_chunk([1, 2]);
         assert!(!state.is_cached([1, 2]));
@@ -274,7 +282,7 @@ mod tests {
             dimension: Some("minecraft:overworld".to_string()),
             ..Default::default()
         };
-        state.chunks.insert([3, 4], vec![[48, 64, 64]]);
+        state.chunks.insert([3, 4], vec![([48, 64, 64], true)]);
         state.scan_queue.push_back([7, 8]);
         // A new level handle clears the roster but keeps the dimension: the
         // load/unload hooks own it, and `client_block_changed` events must

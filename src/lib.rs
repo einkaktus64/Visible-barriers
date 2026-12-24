@@ -21,14 +21,16 @@
 
 mod cache;
 mod config;
+mod pipeline;
 mod render;
+mod texture;
 
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use mod_api::{
     BlockKey, ClientBlockChangedEvent, ClientHost, ClientLevelLoadEvent, ClientLevelUnloadEvent,
     ClientSetupEvent, ClientTickPreEvent, Hooks, KeyConflictContext, KeyRegistration, Registrar,
-    RegistrationContext, SettingSpec, SubmitCustomGeometryEvent, WorldQuad,
+    RegistrationContext, RenderPipelineRef, SettingSpec, SubmitCustomGeometryEvent, WorldQuad,
 };
 // The toggle's state is refreshed by the typed setting reads each tick, which
 // stay current after both the mod's own writes and the player's edits, so no
@@ -42,7 +44,9 @@ use crate::config::{
     SETTING_ENABLED_LABEL_EN, SETTING_ENABLED_LABEL_KEY, SETTING_ENABLED_TOOLTIP_EN,
     SETTING_ENABLED_TOOLTIP_KEY, TARGET_BLOCKS, TRANSLATION_CODE, toggle_value,
 };
-use crate::render::{push_box, select_visible, with_alpha};
+use crate::pipeline::resolve_pipeline;
+use crate::render::{push_box, push_textured_quads, select_visible, with_alpha};
+use crate::texture::BARRIER_PIXEL_BYTES;
 
 /// The mod's own state. One [`Mutex`] holds everything the hooks touch:
 /// hooks take `&self`, and no hook nests into another, so the lock is only
@@ -56,6 +60,9 @@ struct Mod {
 struct ModState {
     /// The target blocks' keys, requested once in `register`.
     target_keys: Vec<BlockKey>,
+    /// The key for `minecraft:barrier`, if it was requested successfully;
+    /// used to tag new cache hits as textured vs solid color.
+    barrier_key: Option<BlockKey>,
     /// The position cache for the client level currently shown.
     cache: CacheState,
     /// The key binding's state on the previous tick, for edge detection.
@@ -64,10 +71,20 @@ struct ModState {
     /// every tick (the game caches them per key, so this is one lookup).
     enabled: bool,
     color: u32,
+    /// The resolved barrier-texture pipeline handle, set in `client_setup` and
+    /// invalidated in `client_resources_reloaded` (resource reloads make the
+    /// handle stale). Lazily re-resolved on the next draw frame. `None` if the
+    /// shader can't build — barriers then draw as solid-color boxes.
+    pipeline_ref: Option<RenderPipelineRef>,
+    /// True once `BARRIER_PIXEL_BYTES` has been uploaded to the pipeline
+    /// buffer this session. The buffer retains its contents frame to frame, so
+    /// the 4096-byte write happens at most once per pipeline resolution.
+    texture_uploaded: bool,
     /// Scratch buffers the render hook reuses: no allocation per frame after
     /// the first warm-up.
-    selected: Vec<(f64, [i32; 3])>,
+    selected: Vec<(f64, [i32; 3], bool)>,
     quads: Vec<WorldQuad>,
+    pipeline_quads: Vec<mod_api::PipelineQuad>,
 }
 
 /// Lock the mod's state, recovering from a poisoned lock: the state holds no
@@ -94,7 +111,16 @@ impl Hooks for Mod {
         for id in TARGET_BLOCKS {
             target_keys.push(r.block_key(id));
         }
-        lock(&self.state).target_keys = target_keys;
+        // Remember which target key is the barrier block, so block-change
+        // events can tag new hits as textured (barrier) or solid (other).
+        // Computed before `target_keys` is moved into the state.
+        let barrier_key = TARGET_BLOCKS
+            .iter()
+            .position(|&id| id == "minecraft:barrier")
+            .and_then(|i| target_keys.get(i).copied());
+        let mut st = lock(&self.state);
+        st.target_keys = target_keys;
+        st.barrier_key = barrier_key;
 
         // The on/off toggle and the highlight color, on the mod's page in
         // Options > Mods. Labels and tooltips are translation keys; the
@@ -126,6 +152,15 @@ impl Hooks for Mod {
         );
     }
 
+    /// Register the barrier-texture render pipeline at client startup.
+    fn register_render_pipelines(
+        &self,
+        _context: &RegistrationContext,
+        event: &mut mod_api::RegisterRenderPipelinesEvent<'_>,
+    ) {
+        crate::pipeline::register_pipeline(event);
+    }
+
     /// Install the mod's English strings for its labels, tooltips and key.
     ///
     /// Runtime translation entries overlay resource-pack values and survive
@@ -151,6 +186,23 @@ impl Hooks for Mod {
             ),
         ];
         let _ = host.set_translations(TRANSLATION_CODE, &entries);
+
+        // Resolve the barrier-texture pipeline once resources are published.
+        let mut st = lock(&self.state);
+        st.pipeline_ref = resolve_pipeline(host);
+    }
+
+    /// A resource reload has applied successfully: the retained pipeline handle
+    /// goes stale. Invalidate it so the next draw frame re-resolves (and the
+    /// texture buffer is re-uploaded).
+    fn client_resources_reloaded(
+        &self,
+        _host: &mut dyn ClientHost,
+        _event: &mut mod_api::ClientResourcesReloadedEvent,
+    ) {
+        let mut st = lock(&self.state);
+        st.pipeline_ref = None;
+        st.texture_uploaded = false;
     }
 
     /// A level opened: the whole cache is invalid — the new level's chunks
@@ -293,18 +345,23 @@ impl Hooks for Mod {
             st.cache.queue_chunk(key);
             return;
         }
+        // Copy the barrier key out before the mutable borrow of the chunks map.
+        let is_barrier_key = st.barrier_key == Some(event.new.block());
         if let Some(hits) = st.cache.chunks.get_mut(&key) {
             if old_target {
                 cache::remove_hit(hits, pos);
             }
             if new_target {
-                cache::add_hit(hits, pos);
+                cache::add_hit(hits, pos, is_barrier_key);
             }
         }
     }
 
     /// Draw the highlight boxes: the cached hits near the camera become six
-    /// tested quads each, submitted through the world's own draw context.
+    /// quads each. Non-barrier blocks (structure void, light, moving piston)
+    /// draw as solid-color boxes through `WorldDrawContext::quads`; barrier
+    /// blocks draw through `WorldDrawContext::pipeline_quads` with the
+    /// procedural pixel-art texture mapped onto every face.
     ///
     /// The submission is best-effort: a non-finite coordinate or a full quad
     /// batch is a `DrawError` the game already handles, and dropping the
@@ -321,11 +378,15 @@ impl Hooks for Mod {
         let argb = with_alpha(st.color);
         // Destructure the guard so the cache's hits and the scratch buffers
         // borrow disjoint fields: the selection reads the cache while writing
-        // `selected`, and the quads read `selected` while writing `quads`.
+        // `selected`, and the quads read `selected` while writing `quads` and
+        // `pipeline_quads`.
         let ModState {
             cache,
             selected,
             quads,
+            pipeline_quads,
+            pipeline_ref,
+            texture_uploaded,
             ..
         } = &mut *st;
         // Nearest-first within the radius, capped at the per-frame budget;
@@ -342,12 +403,46 @@ impl Hooks for Mod {
             return;
         }
         quads.clear();
-        for &(_, pos) in selected.iter() {
-            push_box(pos, argb, quads);
+        pipeline_quads.clear();
+        for &(_, pos, is_barrier) in selected.iter() {
+            if is_barrier {
+                push_textured_quads(pos, argb, pipeline_quads);
+            } else {
+                push_box(pos, argb, quads);
+            }
         }
-        // Best-effort: a full batch or a non-finite corner is the game's to
-        // handle; the frame's highlights may drop, the renderer must not.
+        // Solid-color quads for structure void, light and moving piston.
         let _ = event.draw.quads(quads);
+        // Textured barrier quads via the render pipeline. Lazily (re-)resolve
+        // the pipeline if a resource reload invalidated it; fall back to
+        // solid-color boxes if the shader can't build or the draw fails.
+        if !pipeline_quads.is_empty() {
+            if pipeline_ref.is_none() {
+                *pipeline_ref = resolve_pipeline(_host);
+            }
+            if let Some(pipeline) = *pipeline_ref {
+                // Upload the pixel data (4096 bytes retained across frames)
+                // only until a reload invalidates the handle.
+                if !*texture_uploaded {
+                    let _ = event
+                        .draw
+                        .write_pipeline_buffer(pipeline, 0, 0, &BARRIER_PIXEL_BYTES);
+                    *texture_uploaded = true;
+                }
+                let _ = event.draw.pipeline_quads(pipeline, pipeline_quads);
+            } else {
+                // Fallback: draw barrier blocks as solid-color boxes so they
+                // never disappear entirely when the pipeline is unavailable.
+                for &(_, pos, is_barrier) in selected.iter() {
+                    if is_barrier {
+                        push_box(pos, argb, quads);
+                    }
+                }
+                if !quads.is_empty() {
+                    let _ = event.draw.quads(quads);
+                }
+            }
+        }
     }
 }
 
@@ -374,9 +469,11 @@ mod tests {
 
     #[test]
     fn render_scratch_buffers_are_reused_and_refilled() {
-        // The render hook's two scratch buffers: selection then quads.
+        // The render hook's scratch buffers: selection, solid quads, textured quads.
         let mut st = ModState::default();
-        st.cache.chunks.insert([0, 0], vec![[0, 0, 0], [1, 0, 0]]);
+        st.cache
+            .chunks
+            .insert([0, 0], vec![([0, 0, 0], true), ([1, 0, 0], false)]);
         // Frame one: both blocks near the camera.
         let hits = st.cache.chunks.values().flat_map(|h| h.iter().copied());
         select_visible(
@@ -389,12 +486,18 @@ mod tests {
         assert_eq!(st.selected.len(), 2);
         let capacity = st.quads.capacity();
         st.quads.clear();
-        for &(_, pos) in &st.selected {
-            push_box(pos, 0x80ff3030, &mut st.quads);
+        st.pipeline_quads.clear();
+        for &(_, pos, is_barrier) in &st.selected {
+            if is_barrier {
+                push_textured_quads(pos, 0x80ff3030, &mut st.pipeline_quads);
+            } else {
+                push_box(pos, 0x80ff3030, &mut st.quads);
+            }
         }
-        assert_eq!(st.quads.len(), 12); // two blocks, six faces each
+        assert_eq!(st.quads.len(), 6); // one non-barrier block, six faces
+        assert_eq!(st.pipeline_quads.len(), 6); // one barrier block, six faces
         // Frame two: the cache changed; the buffers refill in place.
-        st.cache.chunks.insert([0, 0], vec![[2, 0, 0]]);
+        st.cache.chunks.insert([0, 0], vec![([2, 0, 0], true)]);
         let hits = st.cache.chunks.values().flat_map(|h| h.iter().copied());
         select_visible(
             hits,
@@ -405,19 +508,28 @@ mod tests {
         );
         assert_eq!(st.selected.len(), 1);
         st.quads.clear();
-        for &(_, pos) in &st.selected {
-            push_box(pos, 0x80ff3030, &mut st.quads);
+        st.pipeline_quads.clear();
+        for &(_, pos, is_barrier) in &st.selected {
+            if is_barrier {
+                push_textured_quads(pos, 0x80ff3030, &mut st.pipeline_quads);
+            } else {
+                push_box(pos, 0x80ff3030, &mut st.quads);
+            }
         }
-        assert_eq!(st.quads.len(), 6);
+        assert_eq!(st.quads.len(), 0);
+        assert_eq!(st.pipeline_quads.len(), 6);
         assert!(st.quads.capacity() >= capacity); // reused, never reallocated smaller
     }
 
     #[test]
-    fn default_state_is_disabled_and_red() {
+    fn default_state_has_no_pipeline_until_setup() {
         let st = ModState::default();
         assert!(!st.enabled); // the toggle defaults off
         assert_eq!(st.color, 0); // filled from the setting default on first tick
         assert!(st.selected.is_empty());
         assert!(st.quads.is_empty());
+        assert!(st.pipeline_quads.is_empty());
+        assert!(st.pipeline_ref.is_none()); // resolved in client_setup
+        assert!(st.barrier_key.is_none()); // set in register
     }
 }

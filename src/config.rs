@@ -96,3 +96,13 @@ pub fn palette_entry_is_target(entry: &str) -> bool {
     };
     TARGET_BLOCKS.contains(&name)
 }
+
+/// Returns whether a section palette entry names a barrier block
+/// (`minecraft:barrier`, possibly with properties).
+pub fn palette_entry_is_barrier(entry: &str) -> bool {
+    let name = match entry.find('[') {
+        Some(i) => &entry[..i],
+        None => entry,
+    };
+    name == "minecraft:barrier"
+}
