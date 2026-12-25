@@ -34,29 +34,34 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      # Install the SDK-pinned Rust toolchain directly (skips the redundant
-      # stable install that used to run first). wasm32 is required because
+      # Install the default Rust toolchain (needed to build cargo-horizon-mod
+      # from source and to run fmt/clippy/test). wasm32 is required because
       # `cargo horizon-mod check` type-checks the SDK for host and wasm32.
-      - name: Install SDK-pinned Rust toolchain
-        run: |
-          rust="$(python3 -c 'import json; print(json.load(open(".horizon/sdk/sdk.json"))["toolchain"]["rust"])')"
-          rustup toolchain install "$rust" --profile minimal
-          rustup component add --toolchain "$rust" rustfmt clippy
-          rustup target add --toolchain "$rust" wasm32-unknown-unknown
-          rustup default "$rust"
-          echo "CARGO_HOME=$CARGO_HOME" >> "$GITHUB_ENV"
-          echo "RUSTUP_HOME=$RUSTUP_HOME" >> "$GITHUB_ENV"
-          echo "PATH=$CARGO_HOME/bin:$PATH" >> "$GITHUB_ENV"
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable, 2026-10-16
+        with:
+          components: rustfmt, clippy
+          targets: wasm32-unknown-unknown
 
       - name: Install cargo-horizon-mod for pinned Horizon commit
         run: |
           HORIZON_REV="$(python3 -c 'import tomllib; print(tomllib.load(open("horizon-mod.toml", "rb"))["native"]["horizon"])')"
           cargo install --locked --git https://github.com/horizon-rust/horizon --rev "$HORIZON_REV" cargo-horizon-mod
 
-      # Fetches the pinned SDK into .horizon/ (gitignored) and validates the
-      # manifest and the API items the mod uses.
+      # Fetches the pinned SDK into .horizon/ (gitignored), validates the
+      # manifest, and type-checks the mod against the pinned SDK for host and
+      # wasm32 (this also resolves the SDK-pinned rustc).
       - name: Fetch pinned SDK and check the mod
         run: cargo horizon-mod check
+
+      # Install the SDK-pinned toolchain so `cargo horizon-mod build` can use it
+      # (the SDK pins its own rustc; `cargo horizon-mod build` refuses a
+      # mismatch unless rustup has that exact toolchain).
+      - name: Install the SDK's pinned Rust toolchain
+        run: |
+          rust="$(python3 -c 'import json; print(json.load(open(".horizon/sdk/sdk.json"))["toolchain"]["rust"])')"
+          rustup toolchain install "$rust" --profile minimal
+          rustup target add --toolchain "$rust" wasm32-unknown-unknown
 
       - name: Format, clippy, and unit tests
         run: |
@@ -64,7 +69,7 @@ jobs:
           cargo clippy --all-targets -- -D warnings
           cargo test
 
-      # The release build. Reuses the pinned toolchain installed above.
+      # The release build uses the SDK-pinned toolchain installed above.
       - name: Build the release .hmod and verify the package
         run: |
           cargo horizon-mod build
