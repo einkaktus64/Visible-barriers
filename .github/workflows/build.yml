@@ -21,6 +21,8 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  # Cache key includes the manifest's horizon rev so SDK changes invalidate.
+  HORIZON_REV: ${{ fromJSON('{}') }}
 
 jobs:
   check:
@@ -34,24 +36,64 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable, 2026-10-16
+      - name: Read Horizon rev from manifest
+        id: rev
+        run: |
+          HORIZON_REV="$(python3 -c 'import tomllib; print(tomllib.load(open("horizon-mod.toml", "rb"))["native"]["horizon"])')"
+          echo "horizon_rev=$HORIZON_REV" >> "$GITHUB_OUTPUT"
+
+      - name: Cache cargo registry and git
+        uses: actions/cache@0c45773b623bea8c8e75f8c82b294c903056233b # v4.2.3
         with:
-          components: rustfmt, clippy
-          toolchain: stable
-          # `cargo horizon-mod check` type-checks the pinned SDK for host and
-          # wasm32, so the wasm target must exist even for a native mod.
-          targets: wasm32-unknown-unknown
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-${{ runner.os }}-
+
+      - name: Cache cargo-horizon-mod binary
+        id: cache-cargo-horizon-mod
+        uses: actions/cache@0c45773b623bea8c8e75f8c82b294c903056233b # v4.2.3
+        with:
+          path: ~/.cargo/bin/cargo-horizon-mod
+          key: cargo-horizon-mod-${{ steps.rev.outputs.horizon_rev }}
+
+      - name: Install SDK-pinned Rust toolchain
+        run: |
+          # The SDK pins its own rustc; install it directly (skips the redundant
+          # stable install that used to run first). wasm32 is required because
+          # `cargo horizon-mod check` type-checks the SDK for host and wasm32.
+          rust="$(python3 -c 'import json; print(json.load(open(".horizon/sdk/sdk.json"))["toolchain"]["rust"])')"
+          rustup toolchain install "$rust" --profile minimal
+          rustup component add --toolchain "$rust" rustfmt clippy
+          rustup target add --toolchain "$rust" wasm32-unknown-unknown
+          echo "CARGO_HOME=$CARGO_HOME" >> "$GITHUB_ENV"
+          echo "RUSTUP_HOME=$RUSTUP_HOME" >> "$GITHUB_ENV"
+          echo "PATH=$CARGO_HOME/bin:$PATH" >> "$GITHUB_ENV"
 
       - name: Install cargo-horizon-mod for pinned Horizon commit
+        if: steps.cache-cargo-horizon-mod.outputs.cache-hit != 'true'
         run: |
           HORIZON_REV="$(python3 -c 'import tomllib; print(tomllib.load(open("horizon-mod.toml", "rb"))["native"]["horizon"])')"
           cargo install --locked --git https://github.com/horizon-rust/horizon --rev "$HORIZON_REV" cargo-horizon-mod
 
       # Fetches the pinned SDK into .horizon/ (gitignored) and validates the
       # manifest and the API items the mod uses.
+      - name: Cache pinned SDK (.horizon)
+        uses: actions/cache@0c45773b623bea8c8e75f8c82b294c903056233b # v4.2.3
+        with:
+          path: .horizon
+          key: horizon-sdk-${{ steps.rev.outputs.horizon_rev }}
+
       - name: Fetch pinned SDK and check the mod
         run: cargo horizon-mod check
+
+      - name: Cache build target
+        uses: actions/cache@0c45773b623bea8c8e75f8c82b294c903056233b # v4.2.3
+        with:
+          path: target
+          key: cargo-build-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}-${{ steps.rev.outputs.horizon_rev }}
+          restore-keys: cargo-build-${{ runner.os }}-
 
       - name: Format, clippy, and unit tests
         run: |
@@ -59,13 +101,7 @@ jobs:
           cargo clippy --all-targets -- -D warnings
           cargo test
 
-      # The release build. The SDK pins its own rustc; the toolchain falls back
-      # to a rustup toolchain of that exact version when the PATH one differs.
-      - name: Install the SDK's pinned Rust toolchain
-        run: |
-          rust="$(python3 -c 'import json; print(json.load(open(".horizon/sdk/sdk.json"))["toolchain"]["rust"])')"
-          rustup toolchain install "$rust" --profile minimal
-
+      # The release build. Reuses the pinned toolchain installed above.
       - name: Build the release .hmod and verify the package
         run: |
           cargo horizon-mod build
