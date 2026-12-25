@@ -21,8 +21,6 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  # Cache key includes the manifest's horizon rev so SDK changes invalidate.
-  HORIZON_REV: ${{ fromJSON('{}') }}
 
 jobs:
   check:
