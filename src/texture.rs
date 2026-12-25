@@ -1,61 +1,66 @@
-/// Procedural 16×16 pixel-art texture for barrier blocks.
-///
-/// The texture is generated entirely in Rust as a palette-indexed bitmap and
-/// uploaded to the render pipeline once per frame (the buffer retains its
-/// contents across frames, so the write is cheap). A WGSL fragment shader
-/// maps texture pixels onto barrier faces using nearest-neighbour UV sampling
-/// — no external PNG or GPU resource is ever created.
-///
-/// Palette (all colours are 0xRRGGBB, written as [r, g, b, a] with each
-/// component in 0.0..=1.0 for the pipeline buffer):
-///   0 = #00FFFF  cyan — the centre
-///   1 = #FF8000  orange — the thick outer border and the diagonal stripe
-///   2 = #8000FF  purple — depth shading inside the border
-///   3 = #00FF00  green — bright accent near the border
-///
+//! Procedural 16×16 pixel-art texture for barrier blocks.
+//!
+//! The texture is generated entirely in Rust as a palette-indexed bitmap and
+//! uploaded to the render pipeline once per frame (the buffer retains its
+//! contents across frames, so the write is cheap). A WGSL fragment shader
+//! maps texture pixels onto barrier faces using nearest-neighbour UV sampling
+//! — no external PNG or GPU resource is ever created.
+//!
+//! Design: classic Minecraft barrier — a thick symmetric X inside a bold
+//! border, screaming "DO NOT PASS". A dark translucent centre lets the world
+//! show through slightly so the box still reads as a volume; a saturated
+//! red X pops with maximum contrast. Shade on the inner border and a hot
+//! highlight at the intersection add depth without muddying the icon.
+//!
+//! Palette (each component in 0.0..=1.0, written as [r, g, b, a]):
+//!   0 = #1A0404 void red   — dark translucent centre
+//!   1 = #F21A1A barrier red — border + the big X
+//!   2 = #730C0C shade red   — depth shading inside the border
+//!   3 = #FF8C99 crimson     — hot highlight at the X intersection
+
+/// The four palette colours as [r, g, b, a] in 0.0..=1.0.
 const PALETTE: [[f32; 4]; 4] = [
-    [0.0, 1.0, 1.0, 1.0], // #00FFFF — cyan centre
-    [1.0, 0.5, 0.0, 1.0], // #FF8000 — orange border + stripe
-    [0.5, 0.0, 1.0, 1.0], // #8000FF — purple shading
-    [0.0, 1.0, 0.0, 1.0], // #00FF00 — green highlight
+    [0.100, 0.020, 0.020, 0.550], // #1A0404 — void red centre
+    [0.950, 0.100, 0.100, 0.900], // #F21A1A — barrier red border + X
+    [0.450, 0.050, 0.050, 0.800], // #730C0C — shade red depth
+    [1.000, 0.550, 0.600, 0.950], // #FF8C99 — crimson highlight
 ];
 
 /// Palette indices used in the bitmap.
-const BG: usize = 0; // cyan centre
-const BORDER: usize = 1; // orange outer border + diagonal stripe
-const SHADE: usize = 2; // purple shading
-const HIGHLIGHT: usize = 3; // green highlight
+const BG: usize = 0; // void red — translucent dark centre
+const BORDER: usize = 1; // barrier red — outer border + diagonal X
+const SHADE: usize = 2; // shade red — inner border shading
+const HIGHLIGHT: usize = 3; // crimson — hot centre highlight
 
 /// Returns the palette index for pixel `(x, y)` in the 16×16 texture.
 ///
 /// Design:
-///   - A two-pixel-thick orange border frames the texture.
-///   - Purple shading sits just inside the border.
-///   - Cyan centre fills the interior.
-///   - A diagonal orange stripe runs from the upper-left to the lower-right through the centre.
-///   - Green highlights catch the top-left and bottom-right inside corners.
+///   - Two-pixel-thick red border frames the texture.
+///   - Dark red shading sits just inside the border.
+///   - A thick symmetric X (barrier red) runs corner-to-corner through centre.
+///   - A crimson highlight marks the X intersection at centre.
+///   - The centre (off the X arms) is void red.
 const fn pixel_at(x: usize, y: usize) -> usize {
     // Border (two pixels thick on all sides).
     if x < 2 || x >= 14 || y < 2 || y >= 14 {
         return BORDER;
     }
-    // Diagonal orange stripe from upper-left to lower-right through centre.
-    if x >= 4 && x <= 11 && y >= 4 && y <= 11 && x == y {
-        return BORDER;
-    }
-    // Centre is cyan.
-    if x >= 4 && x <= 11 && y >= 4 && y <= 11 {
-        return BG;
-    }
-    // Highlights at the inside corners (top-left and bottom-right).
-    if (x == 3 || x == 12) && (y == 3 || y == 13) {
-        return HIGHLIGHT;
-    }
-    // Shading just inside the border.
+    // Inner border shading just inside the outer border.
     if x == 2 || x == 13 || y == 2 || y == 13 {
         return SHADE;
     }
-    // Default centre.
+    // Hot crimson highlight at the exact centre intersection of the X.
+    if (x == 7 || x == 8) && (y == 7 || y == 8) {
+        return HIGHLIGHT;
+    }
+    // Thick symmetric X: main diagonal (x == y) and anti-diagonal (x + y == 15),
+    // but keep arms inside the shaded ring (x,y in 3..12).
+    let x_in = x >= 3 && x <= 12;
+    let y_in = y >= 3 && y <= 12;
+    if x_in && y_in && (x == y || x + y == 15) {
+        return BORDER;
+    }
+    // Centre is void red.
     BG
 }
 
@@ -145,24 +150,44 @@ mod tests {
     }
 
     #[test]
-    fn border_pixels_are_orange() {
+    fn border_pixels_are_barrier_red() {
         assert_eq!(BARRIER_PIXELS[0], PALETTE[BORDER]);
         assert_eq!(BARRIER_PIXELS[255], PALETTE[BORDER]);
     }
 
     #[test]
-    fn centre_pixel_is_cyan() {
-        // (7, 8) and (8, 7) are at the centre, off the diagonal — cyan.
-        assert_eq!(BARRIER_PIXELS[7 * 16 + 8], PALETTE[BG]);
-        assert_eq!(BARRIER_PIXELS[8 * 16 + 7], PALETTE[BG]);
+    fn centre_pixel_is_highlight() {
+        // The X intersection at (7,7), (7,8), (8,7), (8,8) is crimson highlight.
+        assert_eq!(BARRIER_PIXELS[7 * 16 + 7], PALETTE[HIGHLIGHT]);
+        assert_eq!(BARRIER_PIXELS[7 * 16 + 8], PALETTE[HIGHLIGHT]);
+        assert_eq!(BARRIER_PIXELS[8 * 16 + 7], PALETTE[HIGHLIGHT]);
+        assert_eq!(BARRIER_PIXELS[8 * 16 + 8], PALETTE[HIGHLIGHT]);
     }
 
     #[test]
-    fn diagonal_stripe_is_orange() {
-        // The diagonal stripe passes through (4, 4) to (11, 11).
+    fn x_arms_are_barrier_red() {
+        // Main diagonal inside the shaded ring.
         assert_eq!(BARRIER_PIXELS[4 * 16 + 4], PALETTE[BORDER]);
-        assert_eq!(BARRIER_PIXELS[7 * 16 + 7], PALETTE[BORDER]);
+        assert_eq!(BARRIER_PIXELS[5 * 16 + 5], PALETTE[BORDER]);
+        assert_eq!(BARRIER_PIXELS[10 * 16 + 10], PALETTE[BORDER]);
         assert_eq!(BARRIER_PIXELS[11 * 16 + 11], PALETTE[BORDER]);
+        // Anti-diagonal inside the shaded ring.
+        assert_eq!(BARRIER_PIXELS[4 * 16 + 11], PALETTE[BORDER]);
+        assert_eq!(BARRIER_PIXELS[5 * 16 + 10], PALETTE[BORDER]);
+        assert_eq!(BARRIER_PIXELS[10 * 16 + 5], PALETTE[BORDER]);
+        assert_eq!(BARRIER_PIXELS[11 * 16 + 4], PALETTE[BORDER]);
+    }
+
+    #[test]
+    fn centre_off_x_is_void_red() {
+        // (4, 5) is centre but not on an X arm — void red.
+        assert_eq!(BARRIER_PIXELS[4 * 16 + 5], PALETTE[BG]);
+        // (5, 4) likewise.
+        assert_eq!(BARRIER_PIXELS[5 * 16 + 4], PALETTE[BG]);
+        // (10, 11) likewise.
+        assert_eq!(BARRIER_PIXELS[10 * 16 + 11], PALETTE[BG]);
+        // (11, 10) likewise.
+        assert_eq!(BARRIER_PIXELS[11 * 16 + 10], PALETTE[BG]);
     }
 
     #[test]
@@ -171,12 +196,9 @@ mod tests {
         assert_eq!(BARRIER_PIXELS[2 * 16 + 2], PALETTE[SHADE]);
         // (13, 13) is just inside the bottom-right border corner — shaded.
         assert_eq!(BARRIER_PIXELS[13 * 16 + 13], PALETTE[SHADE]);
-    }
-
-    #[test]
-    fn highlight_at_inside_corners() {
-        // (3, 3) and (12, 13) are highlight pixels.
-        assert_eq!(BARRIER_PIXELS[3 * 16 + 3], PALETTE[HIGHLIGHT]);
-        assert_eq!(BARRIER_PIXELS[13 * 16 + 12], PALETTE[HIGHLIGHT]);
+        // (2, 13) top-left... no, bottom-left inner corner.
+        assert_eq!(BARRIER_PIXELS[13 * 16 + 2], PALETTE[SHADE]);
+        // (2, 13) top-right inner corner.
+        assert_eq!(BARRIER_PIXELS[2 * 16 + 13], PALETTE[SHADE]);
     }
 }

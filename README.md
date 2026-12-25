@@ -21,8 +21,8 @@ voids and lights are — toggled from a single key.
 - **Boxes, not overlays**: highlight quads are submitted through the game's own
   world draw context with depth testing, so terrain in front of a barrier hides it
   and the world's depth still cuts the highlight. Barrier blocks additionally get
-  a **procedural 16×16 pixel-art texture** (orange border, purple shading,
-  bright-green highlights, diagonal warning stripe on a cyan centre) mapped
+  a **procedural 16×16 pixel-art texture** (void-red centre, barrier-red
+  border + thick X, shade-red inner border, crimson centre highlight) mapped
   onto every face through a custom render pipeline — no external texture assets.
 - **Bounded work**: at most 64 blocks of render radius, 512 highlighted blocks per
   frame (nearest first), and 8 chunk columns scanned per tick. The position cache
