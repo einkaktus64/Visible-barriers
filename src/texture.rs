@@ -1,51 +1,49 @@
-//! Procedural 16×16 pixel-art texture for barrier blocks.
-//!
-//! The texture is generated entirely in Rust as a palette-indexed bitmap and
-//! uploaded to the render pipeline once per frame (the buffer retains its
-//! contents across frames, so the write is cheap). A WGSL fragment shader
-//! maps texture pixels onto barrier faces using nearest-neighbour UV sampling
-//! — no external PNG or GPU resource is ever created.
-//!
-//! Palette (all colours are 0xRRGGBB, written as [r, g, b, a] with each
-//! component in 0.0..=1.0 for the pipeline buffer):
-//!   0 = #080808  nearly black — the centre
-//!   1 = #FF2020  bright red — the thick outer border and the diagonal stripe
-//!   2 = #990000  dark crimson — depth shading inside the border
-//!   3 = #FF5555  highlight red — bright accent near the border
-
-/// The four palette colours as [r, g, b, a] in 0.0..=1.0.
+/// Procedural 16×16 pixel-art texture for barrier blocks.
+///
+/// The texture is generated entirely in Rust as a palette-indexed bitmap and
+/// uploaded to the render pipeline once per frame (the buffer retains its
+/// contents across frames, so the write is cheap). A WGSL fragment shader
+/// maps texture pixels onto barrier faces using nearest-neighbour UV sampling
+/// — no external PNG or GPU resource is ever created.
+///
+/// Palette (all colours are 0xRRGGBB, written as [r, g, b, a] with each
+/// component in 0.0..=1.0 for the pipeline buffer):
+///   0 = #00FFFF  cyan — the centre
+///   1 = #FF8000  orange — the thick outer border and the diagonal stripe
+///   2 = #8000FF  purple — depth shading inside the border
+///   3 = #00FF00  green — bright accent near the border
+///
 const PALETTE: [[f32; 4]; 4] = [
-    [0.031, 0.031, 0.031, 1.0], // #080808 — nearly black centre
-    [1.000, 0.125, 0.125, 1.0], // #FF2020 — bright red border + stripe
-    [0.600, 0.000, 0.000, 1.0], // #990000 — dark crimson shading
-    [1.000, 0.333, 0.333, 1.0], // #FF5555 — bright red highlight
+    [0.0, 1.0, 1.0, 1.0], // #00FFFF — cyan centre
+    [1.0, 0.5, 0.0, 1.0], // #FF8000 — orange border + stripe
+    [0.5, 0.0, 1.0, 1.0], // #8000FF — purple shading
+    [0.0, 1.0, 0.0, 1.0], // #00FF00 — green highlight
 ];
 
 /// Palette indices used in the bitmap.
-const BG: usize = 0; // nearly black centre
-const BORDER: usize = 1; // bright red outer border + diagonal stripe
-const SHADE: usize = 2; // dark crimson shading
-const HIGHLIGHT: usize = 3; // bright red highlight
+const BG: usize = 0; // cyan centre
+const BORDER: usize = 1; // orange outer border + diagonal stripe
+const SHADE: usize = 2; // purple shading
+const HIGHLIGHT: usize = 3; // green highlight
 
 /// Returns the palette index for pixel `(x, y)` in the 16×16 texture.
 ///
 /// Design:
-///   - A two-pixel-thick bright-red border frames the texture.
-///   - Dark crimson shading sits just inside the border for depth.
-///   - Bright red highlights catch the top-left inside corners.
-///   - The 8×8 centre is nearly black.
-///   - A diagonal bright-red warning stripe runs from the upper-left to the
-///     lower-right through the centre.
+///   - A two-pixel-thick orange border frames the texture.
+///   - Purple shading sits just inside the border.
+///   - Cyan centre fills the interior.
+///   - A diagonal orange stripe runs from the upper-left to the lower-right through the centre.
+///   - Green highlights catch the top-left and bottom-right inside corners.
 const fn pixel_at(x: usize, y: usize) -> usize {
     // Border (two pixels thick on all sides).
     if x < 2 || x >= 14 || y < 2 || y >= 14 {
         return BORDER;
     }
-    // Diagonal warning stripe from upper-left to lower-right through centre.
+    // Diagonal orange stripe from upper-left to lower-right through centre.
     if x >= 4 && x <= 11 && y >= 4 && y <= 11 && x == y {
         return BORDER;
     }
-    // Centre is nearly black.
+    // Centre is cyan.
     if x >= 4 && x <= 11 && y >= 4 && y <= 11 {
         return BG;
     }
@@ -54,7 +52,11 @@ const fn pixel_at(x: usize, y: usize) -> usize {
         return HIGHLIGHT;
     }
     // Shading just inside the border.
-    SHADE
+    if x == 2 || x == 13 || y == 2 || y == 13 {
+        return SHADE;
+    }
+    // Default centre.
+    BG
 }
 
 /// Build the 16×16 pixel array at compile time.
@@ -143,20 +145,20 @@ mod tests {
     }
 
     #[test]
-    fn border_pixels_are_bright_red() {
+    fn border_pixels_are_orange() {
         assert_eq!(BARRIER_PIXELS[0], PALETTE[BORDER]);
         assert_eq!(BARRIER_PIXELS[255], PALETTE[BORDER]);
     }
 
     #[test]
-    fn centre_pixel_is_nearly_black() {
-        // (7, 8) and (8, 7) are at the centre, off the diagonal — nearly black.
+    fn centre_pixel_is_cyan() {
+        // (7, 8) and (8, 7) are at the centre, off the diagonal — cyan.
         assert_eq!(BARRIER_PIXELS[7 * 16 + 8], PALETTE[BG]);
         assert_eq!(BARRIER_PIXELS[8 * 16 + 7], PALETTE[BG]);
     }
 
     #[test]
-    fn diagonal_stripe_is_bright_red() {
+    fn diagonal_stripe_is_orange() {
         // The diagonal stripe passes through (4, 4) to (11, 11).
         assert_eq!(BARRIER_PIXELS[4 * 16 + 4], PALETTE[BORDER]);
         assert_eq!(BARRIER_PIXELS[7 * 16 + 7], PALETTE[BORDER]);
